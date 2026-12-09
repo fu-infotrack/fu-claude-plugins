@@ -57,7 +57,8 @@ STATE_DIR="$BASE_DIR/state/$REPO_SLUG"
 # sub-agent found zero BLOCKERs: an APPROVE is a durable, outward-facing GitHub
 # signal (it can satisfy branch protection and unblock a merge), so it has to be
 # asked for. Enable it for a tick with `/review-prs --auto-approve`, or by setting
-# PR_REVIEW_AUTO_APPROVE=1. The mode is recorded on DISK for the tick so the post
+# PR_REVIEW_AUTO_APPROVE=1. `--auto-approve-nits` (or PR_REVIEW_AUTO_APPROVE=nits)
+# implies it and writes `nits` into the file, which opens the nits gate too. The mode is recorded on DISK for the tick so the post
 # step reads it back the same way it reads the findings — a mid-tick compaction
 # can never flip a COMMENT tick into an approving one.
 AUTO_APPROVE_FILE="$STATE_DIR/auto-approve"
@@ -83,21 +84,27 @@ mkdir -p "$STATE_DIR"
 #                                       or the first PR path that is not (classify_pr_files)
 #   oneway    oneway-<pr>.txt           `clear`, or the first PR path on the one-way
 #                                       list (classify_one_way_files)
+#   nitsway   nitsway-<pr>.txt          `clear`, or the first PR path on the nits gate's
+#                                       wider one-way list, or a submodule the PR moves
+#                                       (classify_nits_files)
 #   approval  approval-<pr>.txt         `approved <commit>` when the user approved this
-#                                       PR by hand before, else `none` (prior_manual_approval);
+#                                       PR by hand before, `changes-requested` when their
+#                                       latest decision by hand requested changes, else
+#                                       `none` (prior_manual_approval);
 #                                       then `approved_base=`/`head_base=` lines when that
 #                                       commit is not the head (prepare_since_approval)
 #   empty     empty-<pr>                record of a head at which the PR changes no
 #                                       file — detection skips it until the tree moves
 #   mode      mode-<pr>                 a /review-pr run's mode: `single`, plus
-#                                       `auto-approve` when asked (pr_review_one), plus
+#                                       `auto-approve` when asked (pr_review_one), and
+#                                       `auto-approve-nits` too for --auto-approve-nits, plus
 #                                       `routine` and `fanout` for a routine run
 #   part_<d>  findings-<pr>.<d>.json    a FANOUT finder's candidates for angle group <d>
 #                                       (ROUTINE_DIMENSIONS), verified into `findings`
 # `reviewed`, `carried` and `empty` outlive a dispatch (DURABLE_KINDS, removed by
 # purge once the PR closes); the rest live for one dispatch (TRANSIENT_KINDS).
 DURABLE_KINDS="reviewed carried empty"
-TRANSIENT_KINDS="pending scope prior findings gate oneway approval mode part_diff part_trace part_cleanup part_intent"
+TRANSIENT_KINDS="pending scope prior findings gate oneway nitsway approval mode part_diff part_trace part_cleanup part_intent"
 
 pr_path() {
     local kind=$1 pr=$2
@@ -110,6 +117,7 @@ pr_path() {
         findings) printf '%s/findings-%s.json\n'      "$STATE_DIR" "$pr" ;;
         gate)     printf '%s/gate-%s.txt\n'           "$STATE_DIR" "$pr" ;;
         oneway)   printf '%s/oneway-%s.txt\n'         "$STATE_DIR" "$pr" ;;
+        nitsway)  printf '%s/nitsway-%s.txt\n'        "$STATE_DIR" "$pr" ;;
         approval) printf '%s/approval-%s.txt\n'       "$STATE_DIR" "$pr" ;;
         empty)    printf '%s/empty-%s\n'              "$STATE_DIR" "$pr" ;;
         mode)     printf '%s/mode-%s\n'               "$STATE_DIR" "$pr" ;;
@@ -436,16 +444,21 @@ write_prior_findings() {
 # the running tick's mode. Absent flag => the file is removed, i.e. every tick
 # re-declares its mode and a stale flag cannot leak into a later tick.
 pr_review_set_mode() {
-    local want=0 a
+    local want=0 nits=0 a
     for a in "$@"; do
         case "$a" in
             "") ;;
             --auto-approve|--approve) want=1 ;;
+            --auto-approve-nits) want=1 nits=1 ;;
             *) log "WARNING: ignoring unrecognised argument '$a'" ;;
         esac
     done
     [ "${PR_REVIEW_AUTO_APPROVE:-0}" = "1" ] && want=1
-    if [ "$want" = 1 ]; then
+    [ "${PR_REVIEW_AUTO_APPROVE:-0}" = nits ] && want=1 nits=1
+    if [ "$nits" = 1 ]; then
+        echo nits > "$AUTO_APPROVE_FILE"
+        log "auto-approve ENABLED with the nits gate — a review with zero BLOCKERs may post as APPROVE"
+    elif [ "$want" = 1 ]; then
         : > "$AUTO_APPROVE_FILE"
         log "auto-approve ENABLED — a review with zero BLOCKERs will post as APPROVE"
     else
@@ -463,6 +476,18 @@ auto_approve_enabled() {
         return
     fi
     [ -f "$AUTO_APPROVE_FILE" ]
+}
+# Whether the nits gate is open for this PR: its mode file says
+# `auto-approve-nits`, or (a loop tick) the tick-wide flag says `nits`.
+# auto_approve_nits_enabled <pr>
+auto_approve_nits_enabled() {
+    local mode
+    mode=$(pr_path mode "$1")
+    if [ -f "$mode" ]; then
+        grep -qx auto-approve-nits "$mode"
+        return
+    fi
+    grep -qx nits "$AUTO_APPROVE_FILE" 2>/dev/null
 }
 single_run() { [ -f "$(pr_path mode "$1")" ]; }
 # Mode lines a routine run adds (pr_review_one --routine). mode_has <pr> <line>
@@ -548,6 +573,76 @@ classify_one_way_files() {
         path_in "$f" "${pats[@]}" && { printf '%s\n' "$f"; return 0; }
     done
     [ "$n" -gt 0 ] && echo clear || echo "(no files)"
+}
+
+# The nits gate (--auto-approve-nits) approves a zero-BLOCKER review of ANY code,
+# so its floor is wider: compliance-claude-plugins' ONE_WAY_PATHS (co-review-prs
+# approval.ts, #67) plus this file's own one-way entries. Besides schema,
+# contracts, infrastructure and pipelines it keeps out what reaches past the
+# diff: the scripts and YAML pipelines run, deployed settings, dependencies and
+# build files, ownership, and agent instructions. Matched case-insensitively, as
+# compliance does; same pattern rules otherwise. A submodule the PR moves is
+# one-way whatever its name. Override the whole list with the fu-tools array
+# `review-prs.nits_one_way_paths`.
+NITS_ONE_WAY_PATHS_DEFAULT=(
+    # schema and data migrations
+    'migrations/*' '*/migrations/*' '*modelsnapshot.cs' '*.sql'
+    # contracts other systems consume
+    '*.proto' '*.avsc' '*.graphql' '*.gql' '*openapi*' '*swagger*' '*.contracts/*'
+    'contracts/*' '*/contracts/*'
+    # infrastructure, deployed settings, pipelines and the scripts they run
+    '*.tf' '*.tfvars' '*.bicep' '*.yml' '*.yaml' '*.tpl' 'k8s/*' '*/k8s/*' '*k8_settings*'
+    'helm/*' '*/helm/*' 'charts/*' '*/charts/*' 'pipelines/*' '*/pipelines/*' '.gitlab-ci*'
+    '*appsettings*' '*.config' '*.pubxml' '*.hcl' '.env*' '*/.env*'
+    '*.ps1' '*.psm1' '*.sh' '*.cmd' '*.bat' 'makefile' '*/makefile' '*.cake'
+    'jenkinsfile*' '*/jenkinsfile*' '.husky/*' '*/.husky/*' '.github/*'
+    '*azure-pipelines*' '.azure-pipelines/*' '*/.azure-pipelines/*' '.azuredevops/*' '*/.azuredevops/*'
+    'dockerfile*' '*/dockerfile*' '*.dockerfile' '*docker-compose*' '*.dockerignore'
+    # dependencies and build
+    '*.*proj' '*.sln' '*.slnx' '*.props' '*.targets' 'global.json' '*/global.json'
+    'nuget.config' '*/nuget.config' 'package.json' '*/package.json' '*package-lock.json'
+    '*packages.lock.json' '*pnpm-lock.yaml' '*npm-shrinkwrap.json' '*.lock' '*.lockb'
+    '*.npmrc' '*.yarnrc' '*pnpmfile*' '*.toml' '*requirements*.txt'
+    'setup.py' '*/setup.py' 'setup.cfg' '*/setup.cfg' 'pipfile' '*/pipfile'
+    'go.mod' '*/go.mod' 'go.sum' '*/go.sum' 'go.work*' '*/go.work*' 'pom.xml' '*/pom.xml'
+    '*.gradle' '*.gradle.kts' 'gradle.properties' '*/gradle.properties' '*gradle-wrapper.properties'
+    'gemfile' '*/gemfile' '*.gemspec' '.gitmodules' '*/.gitmodules'
+    # ownership and agent instructions
+    '*codeowners' '*claude.md' '*claude.local.md' '*agents.md' '*skill.md'
+    '.claude/*' '*/.claude/*' '*/.claude-plugin/*' 'skills/*' '*/skills/*'
+    'agents/*.md' '*/agents/*.md' 'commands/*.md' '*/commands/*.md' '*hooks.json' '*mcp.json'
+)
+
+# Read pulls/files rows on stdin: `path<TAB>previous_path<TAB>submodule-or-empty`.
+# Print the first path (either side of a rename) on the nits gate's one-way list,
+# or `<path> (submodule)` for a submodule the PR moves, else `clear`. Matched
+# case-insensitively. An empty list is not clear.
+classify_nits_files() {
+    local -a pats=()
+    local f prev sub n=0 out="" restore
+    mapfile -t pats < <(fu_cfg nits_one_way_paths | grep .)
+    [ "${#pats[@]}" -gt 0 ] || pats=("${NITS_ONE_WAY_PATHS_DEFAULT[@]}")
+    restore=$(shopt -p nocasematch)
+    shopt -s nocasematch
+    local line rest
+    # Split by hand: `read` with a tab IFS collapses the empty middle field.
+    while IFS= read -r line; do
+        f=${line%%$'\t'*} prev="" sub=""
+        if [[ "$line" == *$'\t'* ]]; then
+            rest=${line#*$'\t'}
+            prev=${rest%%$'\t'*}
+            [[ "$rest" == *$'\t'* ]] && sub=${rest#*$'\t'}
+        fi
+        [ -n "$f" ] || continue
+        n=$((n + 1))
+        if [ -n "$sub" ]; then out="$f (submodule)"; break; fi
+        if path_in "$f" "${pats[@]}"; then out=$f; break; fi
+        if [ -n "$prev" ] && path_in "$prev" "${pats[@]}"; then out=$prev; break; fi
+    done
+    eval "$restore"
+    if [ -n "$out" ]; then printf '%s\n' "$out"
+    elif [ "$n" -gt 0 ]; then echo clear
+    else echo "(no files)"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -786,6 +881,7 @@ prior_manual_approval() {
              | [.submitted_at, .state, .commit_id] | @tsv") || return 1
     LC_ALL=C sort <<< "$rows" | grep . | tail -n 1 | awk -F'\t' '
         $2 == "APPROVED" || $2 == "DISMISSED" { print "approved " $3; found = 1 }
+        $2 == "CHANGES_REQUESTED" { print "changes-requested"; found = 1 }
         END { if (!found) print "none" }'
 }
 
@@ -1112,14 +1208,19 @@ write_review_scope() {
     scope_file=$(pr_path scope "$pr")
     rm -f "$scope_file"
     local listing
+    # Third column: `submodule` when the file is a submodule pointer (GitHub's
+    # patch for one is a single `Subproject commit <sha>` line).
     listing=$(gh_api_pages "repos/$REPO/pulls/$pr/files" \
-        '.[] | [.filename, (.previous_filename // "")] | @tsv' 2>/dev/null) || return 1
+        '.[] | [.filename, (.previous_filename // ""),
+                (if ((.patch // "") | test("^@@[^\\n]*@@\\n[-+]Subproject commit [0-9a-f]{40}"))
+                 then "submodule" else "" end)] | @tsv' 2>/dev/null) || return 1
     pr_files=$(printf '%s\n' "$listing" | cut -f1 | grep . | LC_ALL=C sort -u)
     [ -z "$pr_files" ] && return 2
     # The approval gate judges the WHOLE PR, never just a DELTA, and a rename's
     # old path too — moving code into docs/ still deletes code.
-    tr '\t' '\n' <<< "$listing" | grep . | classify_pr_files > "$(pr_path gate "$pr")"
-    tr '\t' '\n' <<< "$listing" | grep . | classify_one_way_files > "$(pr_path oneway "$pr")"
+    cut -f1,2 <<< "$listing" | tr '\t' '\n' | grep . | classify_pr_files > "$(pr_path gate "$pr")"
+    cut -f1,2 <<< "$listing" | tr '\t' '\n' | grep . | classify_one_way_files > "$(pr_path oneway "$pr")"
+    classify_nits_files <<< "$listing" > "$(pr_path nitsway "$pr")"
     local approval
     approval=$(prior_manual_approval "$pr") && printf '%s\n' "$approval" > "$(pr_path approval "$pr")"
 
@@ -1310,7 +1411,12 @@ pr_review_finish() {
         # door with a contained or local blast radius and that touches nothing
         # on the one-way list (ONE_WAY_PATHS_DEFAULT). A missing record or
         # judgement fails closed.
+        # Third, with --auto-approve-nits only: a review with only nits (no open
+        # BLOCKER) of a PR with no path on NITS_ONE_WAY_PATHS_DEFAULT and no
+        # submodule move (the `nitsway` record), unless the user's latest
+        # decision by hand requested changes (the `approval` record).
         local gate="" oneway="" danger="" approval="" approved_at="" since="" reapproved=""
+        local nitsway="" nitsgate=""
         if [ "$decision" = "APPROVE" ]; then
             gate=$(head -n 1 "$(pr_path gate "$pr")" 2>/dev/null)
             approval=$(head -n 1 "$(pr_path approval "$pr")" 2>/dev/null)
@@ -1325,8 +1431,16 @@ pr_review_finish() {
                     log "PR #$pr: you approved it by hand at $approved_at, but not re-approving: ${since:-intent since then not judged}"
                 danger=$(findings_danger <<< "$findings")
                 oneway=$(head -n 1 "$(pr_path oneway "$pr")" 2>/dev/null)
+                nitsway=$(head -n 1 "$(pr_path nitsway "$pr")" 2>/dev/null)
                 if { [ "$danger" = "two-way contained" ] || [ "$danger" = "two-way local" ]; } && [ "$oneway" = clear ]; then
                     log "PR #$pr: no blockers found, not docs/tests/UI only (${gate:-no gate record}), but $danger — approving"
+                elif auto_approve_nits_enabled "$pr" && [ "$nitsway" = clear ] && [ "$approval" != changes-requested ]; then
+                    nitsgate=1
+                    log "PR #$pr: no blockers found and no path on the nits gate's one-way list — approving (--auto-approve-nits)"
+                elif auto_approve_nits_enabled "$pr"; then
+                    log "PR #$pr: no blockers found, but the nits gate is shut ($([ "$approval" = changes-requested ] && echo 'you requested changes by hand' || echo "one-way list: ${nitsway:-no record}")) — posting COMMENT"
+                    decision="COMMENT"
+                    downgraded=4
                 else
                     log "PR #$pr: no blockers found, but not docs/tests/UI only (${gate:-no gate record}) and not approvable by merge danger (${danger:-not judged}; one-way list: ${oneway:-no record}) — posting COMMENT"
                     decision="COMMENT"
@@ -1342,6 +1456,21 @@ pr_review_finish() {
         if [ -n "$reapproved" ]; then
             footer="$footer
 *Re-approved: you approved this PR by hand before (at \`${reapproved:0:7}\`), and this review found no blockers.*"
+        elif [ -n "$nitsgate" ]; then
+            footer="$footer
+*Auto-approved: no blockers found, and no path is on the one-way list.*"
+        elif [ "$downgraded" = 4 ] && [ "$approval" = changes-requested ]; then
+            footer="$footer
+*No blockers found. Posted as a comment, not an approval — you requested changes by hand.*"
+        elif [ "$downgraded" = 4 ] && [[ "$nitsway" == *" (submodule)" ]]; then
+            footer="$footer
+*No blockers found. Posted as a comment, not an approval — \`${nitsway% (submodule)}\` is a submodule.*"
+        elif [ "$downgraded" = 4 ] && [ -n "$nitsway" ] && [ "$nitsway" != "(no files)" ]; then
+            footer="$footer
+*No blockers found. Posted as a comment, not an approval — \`$nitsway\` is on the one-way list.*"
+        elif [ "$downgraded" = 4 ]; then
+            footer="$footer
+*No blockers found. Posted as a comment, not an approval — the PR's files could not be checked against the one-way list.*"
         elif [ "$downgraded" = 1 ]; then
             footer="$footer
 *No blockers found. Posted as a comment, not an approval — auto-approve is off.*"
@@ -1520,11 +1649,12 @@ one_skip() {
 # by the agent blocks (routine_prompts). The mode goes to disk per PR (`mode`),
 # never the loop's tick-wide flag.
 pr_review_one() {
-    local a pr="" url_repo="" approve=0 routine=0
+    local a pr="" url_repo="" approve=0 nits=0 routine=0
     for a in "$@"; do
         case "$a" in
             "") ;;
             --auto-approve|--approve) approve=1 ;;
+            --auto-approve-nits) approve=1 nits=1 ;;
             --routine) routine=1 ;;
             https://github.com/*/pull/*)
                 url_repo=$(sed -nE 's#^https://github\.com/([^/]+/[^/]+)/pull/[0-9]+.*#\1#p' <<< "$a")
@@ -1535,6 +1665,7 @@ pr_review_one() {
         esac
     done
     [ "${PR_REVIEW_AUTO_APPROVE:-0}" = 1 ] && approve=1
+    [ "${PR_REVIEW_AUTO_APPROVE:-0}" = nits ] && approve=1 nits=1
     if [ -n "$url_repo" ] && [ "$url_repo" != "$REPO" ]; then
         # Every path derives from REPO at source time.
         export PR_REVIEW_REPO=$url_repo
@@ -1555,9 +1686,9 @@ pr_review_one() {
         one_skip; return 0
     fi
 
-    { echo single; [ "$approve" = 1 ] && echo auto-approve; [ "$routine" = 1 ] && echo routine; } \
-        > "$(pr_path mode "$pr")"
-    log "PR #$pr: auto-approve $([ "$approve" = 1 ] && echo ENABLED || echo off)"
+    { echo single; [ "$approve" = 1 ] && echo auto-approve; [ "$nits" = 1 ] && echo auto-approve-nits
+      [ "$routine" = 1 ] && echo routine; } > "$(pr_path mode "$pr")"
+    log "PR #$pr: auto-approve $([ "$approve" = 1 ] && echo ENABLED || echo off)$([ "$nits" = 1 ] && echo ' (with the nits gate)')"
     pr_review_reset_tree
 
     local out

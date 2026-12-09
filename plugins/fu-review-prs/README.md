@@ -32,7 +32,7 @@ session's own.
 
 ## `/review-pr` — one PR, for a cloud scheduled task
 
-`/review-pr [<pr> | #<pr> | <pr-url>] [--auto-approve]` reviews a single PR with
+`/review-pr [<pr> | #<pr> | <pr-url>] [--auto-approve | --auto-approve-nits]` reviews a single PR with
 the same pre-flight, sub-agent and post step as a tick, but with no lock, no
 detection, no purge and no heartbeat. It is built for a Claude Code cloud
 scheduled task with a GitHub **Pull request → `review_requested`** trigger, where
@@ -72,6 +72,7 @@ merge, so it has to be asked for:
 
 ```
 /loop 30m /review-prs --auto-approve    # clean docs/tests/UI-only PRs, or ones you approved before, get an APPROVE
+/loop 30m /review-prs --auto-approve-nits  # …and any nits-only PR that touches no one-way path
 /loop 30m /review-prs                   # default: comment-only
 ```
 
@@ -131,6 +132,31 @@ An approval of the head itself needs no judgement. A push-dismissed approval
 `COMMENTED` reviews are ignored. The body shows *Since your approval at
 `abc1234`: intent unchanged — …*, and the footer says *Re-approved: you approved
 this PR by hand before (at `abc1234`) …*.
+
+**…or, with `--auto-approve-nits`, any PR whose review has only nits and that
+touches no one-way path (all three commands).** Adopted from
+`compliance-claude-plugins`' `co-review-prs` (#67). The flag implies
+`--auto-approve` and adds a last gate, after the three above: a review with no
+open BLOCKER (only NITs, or BLOCKERs a later commit resolved; a deferred or
+acknowledged BLOCKER is still open) approves a code PR when no file — the whole
+PR, both sides of a rename — is on the wider `NITS_ONE_WAY_PATHS_DEFAULT` list
+and no submodule pointer moved. That list is compliance's `ONE_WAY_PATHS` plus
+this plugin's own one-way entries: migrations and `*ModelSnapshot.cs`,
+contracts, infrastructure and `*.yml`/`*.yaml`, `appsettings*`/`*.config`/`.env*`,
+the scripts pipelines run (`*.sh`, `*.ps1`, `Makefile`, …), dependencies and build
+files (`*.csproj`, `*.props`, `*.sln`, `package.json`, lock files, `go.mod`,
+`pom.xml`, …), `CODEOWNERS`, and agent instructions (`CLAUDE.md`, `AGENTS.md`,
+`.claude/`, `skills/`). It is matched case-insensitively, and pre-flight records
+the result in `nitsway-<PR>.txt` (`clear`, the first one-way path, or `<path>
+(submodule)`); replace the list with the fu-tools array
+`review-prs.nits_one_way_paths`. It never approves over your own changes-request:
+when your latest decision by hand is `CHANGES_REQUESTED`, the approval record
+reads `changes-requested` and the gate stays shut. A missing record fails closed.
+The footer says *Auto-approved: no blockers found, and no path is on the one-way
+list.*, or why the gate stayed shut. `--auto-approve` alone is unchanged.
+Compliance's version-bump gate (a patch or minor bump in `package.json`,
+`*.csproj` or `*.props` with its lock files) is not ported: a bump posts as a
+COMMENT.
 
 ## Findings — the sub-agent classifies, bash does the rest
 
@@ -389,8 +415,9 @@ and PR-number-keyed state never collides across repos:
   state/<slug>/findings-<PR>.json      # the sub-agent's findings
   state/<slug>/gate-<PR>.txt           # approval gate: `low-risk` or the first code path
   state/<slug>/oneway-<PR>.txt         # `clear` or the first path on the one-way list
+  state/<slug>/nitsway-<PR>.txt        # the nits gate's check: `clear`, a one-way path, or `<path> (submodule)`
   state/<slug>/approval-<PR>.txt       # `approved <commit>` (your manual approval) or `none`
-  state/<slug>/auto-approve            # present only while a --auto-approve tick runs
+  state/<slug>/auto-approve            # present only while a --auto-approve tick runs (`nits` inside for --auto-approve-nits)
 ```
 
 Every per-PR name above comes from one function, `pr_path <kind> <pr>`. The first

@@ -9,7 +9,7 @@
     { "name": "fu-db-sweep", "source": "./plugins/fu-db-sweep", "category": "productivity",
       "description": "Weekly cloud routine: Datadog Database Monitoring for (repo, db) pairs into de-duped, report-only GitHub issues for prod query and instance problems." },
     { "name": "fu-review-prs", "source": "./plugins/fu-review-prs", "category": "productivity",
-      "description": "Automated PR review orchestrator. Posts COMMENT reviews by default; --auto-approve opts into approving clean docs/tests/UI-only PRs." },
+      "description": "Automated PR review orchestrator. Posts COMMENT reviews by default; --auto-approve opts into approving clean docs/tests/UI-only PRs; --auto-approve-nits also approves nits-only reviews that touch no one-way path." },
     { "name": "fu-skills", "source": "./plugins/fu-skills", "category": "productivity",
       "description": "All fu- scenario skills in one plugin: fu-pg (Postgres via Vault), fu-mssql (SQL Server, Windows auth), fu-k8 (k8dash proxy inspection), fu-pup (Datadog pup CLI), fu-order (Orders API), fu-wsl (WSL provisioning), fu-ce (compound docs), fu-delegate-ready (make a local session the delegate for cloud sessions), plus /ask-fu as the catalogue/router. fu-pg and fu-pup auto-trigger; the rest are hidden from context and invoked explicitly." },
     { "name": "fu-copilot", "source": "./plugins/fu-copilot", "category": "productivity",

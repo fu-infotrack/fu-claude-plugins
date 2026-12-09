@@ -36,7 +36,9 @@ a plugin command.
   since keep its intent (`since_approval`; a later changes-request from you
   cancels the approval). The fu-tools
   overrides of both lists do not reach a cloud session. Everything else posts
-  as a COMMENT.
+  as a COMMENT. To also approve any PR whose review has only nits and that
+  touches no path on the wider one-way list (`NITS_ONE_WAY_PATHS_DEFAULT`),
+  replace `--auto-approve` with `--auto-approve-nits` in the prompt below.
 
 ## Setup (claude.ai/code → Routines → New)
 
