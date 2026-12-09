@@ -26,7 +26,7 @@ a plugin command.
   cloud rules. Finding text follows the ASD-STE100 writing rules. An agent whose call errors (e.g. an
   intermittent Opus safeguard refusal) is re-dispatched once on Sonnet. A
   FANOUT still missing any reviewer's findings after that posts nothing.
-- **`--auto-approve` is on.** A review with zero blockers posts as an APPROVE
+- **`--auto-approve-nits` is on** (it implies `--auto-approve`). A review with zero blockers posts as an APPROVE
   only when every PR file is docs, tests or UI (`LOW_RISK_PATHS_DEFAULT`), or
   when the merger (SINGLE: the reviewer) judges it a two-way door with a
   `contained` or `local` blast radius and no PR file is on the one-way list
@@ -36,7 +36,11 @@ a plugin command.
   since keep its intent (`since_approval`; a later changes-request from you
   cancels the approval). The fu-tools
   overrides of both lists do not reach a cloud session. Everything else posts
-  as a COMMENT.
+  as a COMMENT, except under the nits gate: any PR whose review has only nits
+  approves when it touches no path on the wider one-way list
+  (`NITS_ONE_WAY_PATHS_DEFAULT`), moves no submodule, and you have not
+  requested changes on it by hand. For the old behaviour, pass `--auto-approve`
+  instead in the prompt below.
 
 ## Setup (claude.ai/code → Routines → New)
 
@@ -116,7 +120,7 @@ else
   else
     mkdir -p ~/.claude/pr-review
     printf 'EP=%q\nLIB=%q\n' "$EP" "$LIB" > ~/.claude/pr-review/routine.env
-    cd "$EP" && source "$LIB" && pr_review_one --routine --auto-approve
+    cd "$EP" && source "$LIB" && pr_review_one --routine --auto-approve-nits
   fi
 fi
 ```
@@ -259,7 +263,7 @@ Run, with `<REPO>`, `<name>` and `<PR>` replaced:
 ```bash
 source ~/.claude/pr-review/routine.env
 printf 'EP=%q\nexport PR_REVIEW_REPO=%q\n' /home/user/'<name>' '<REPO>' >> ~/.claude/pr-review/routine.env
-source ~/.claude/pr-review/routine.env && cd "$EP" && source "$LIB" && pr_review_one '<PR>' --routine --auto-approve
+source ~/.claude/pr-review/routine.env && cd "$EP" && source "$LIB" && pr_review_one '<PR>' --routine --auto-approve-nits
 ```
 
 - Output starts with `SKIP` → **stop**. Reply with that line and nothing else.

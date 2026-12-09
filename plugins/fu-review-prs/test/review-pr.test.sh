@@ -153,6 +153,13 @@ eq "mode file" "single
 auto-approve" "$(cat "$STATE/mode-7" 2>/dev/null)"
 eq "no tick-wide flag" "no" "$([ -e "$STATE/auto-approve" ] && echo yes || echo no)"
 new_sandbox
+one 7 --auto-approve-nits --routine
+eq "--auto-approve-nits implies --auto-approve" "single
+auto-approve
+auto-approve-nits
+routine" "$(cat "$STATE/mode-7" 2>/dev/null)"
+eq "no tick-wide flag" "no" "$([ -e "$STATE/auto-approve" ] && echo yes || echo no)"
+new_sandbox
 one 7
 eq "default mode" "single" "$(cat "$STATE/mode-7" 2>/dev/null)"
 

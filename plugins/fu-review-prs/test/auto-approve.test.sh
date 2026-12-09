@@ -104,9 +104,12 @@ trap cleanup EXIT
 # ONEWAY its one-way-list check (default `clear`; `none` seeds no file), and
 # APPROVAL its prior-manual-approval check (default `none`: no file). DANGER
 # adds a merge_danger object to the findings, SINCE a since_approval object.
+# NITSWAY is the nits gate's one-way check (default `clear`; `none` seeds no
+# file); NITS=1 adds a NIT to the findings.
 # run <pr> <APPROVE|COMMENT> <shell-snippet>
 run() {
   local pr=$1 findings='{"findings":[]}' snippet=$3
+  [ "${NITS:-}" = 1 ] && findings='{"findings":[{"severity":"NIT","text":"Rename x"}]}'
   [ "$2" = COMMENT ] && findings='{"findings":[{"severity":"BLOCKER","text":"Boom"}]}'
   [ -n "${DANGER:-}" ] && findings=$(jq -c --argjson d "$DANGER" '. + {merge_danger: $d}' <<< "$findings")
   [ -n "${SINCE:-}" ] && findings=$(jq -c --argjson d "$SINCE" '. + {since_approval: $d}' <<< "$findings")
@@ -119,8 +122,10 @@ run() {
     [ "$5" = none ] || printf "%s\n" "$5" > "$(pr_path gate "$pr")"
     [ "$6" = none ] || printf "%s\n" "$6" > "$(pr_path oneway "$pr")"
     [ "$7" = none ] || printf "%s\n" "$7" > "$(pr_path approval "$pr")"
+    [ "$8" = none ] || printf "%s\n" "$8" > "$(pr_path nitsway "$pr")"
     eval "$4"
-  ' _ "$LIB" "$pr" "$findings" "$snippet" "${GATE-low-risk}" "${ONEWAY-clear}" "${APPROVAL-none}" 2>/dev/null
+  ' _ "$LIB" "$pr" "$findings" "$snippet" "${GATE-low-risk}" "${ONEWAY-clear}" "${APPROVAL-none}" \
+    "${NITSWAY-clear}" 2>/dev/null
 }
 
 # Drive pr_review_init end-to-end (real flock holder, stubbed gh/git) and report
@@ -415,6 +420,102 @@ new_sandbox
 out=$(GATE=src/a.cs APPROVAL=$prior run 7 APPROVE 'pr_review_set_mode --auto-approve; pr_review_finish 7 >/dev/null
   [ -e "$(pr_path approval 7)" ] && echo approval=present || echo approval=absent')
 has "approval cleared" "approval=absent" "$out"
+cleanup
+
+# ── --auto-approve-nits ──────────────────────────────────────────────────────
+
+echo "== --auto-approve: a nits-only code PR still posts as COMMENT (the nits gate is opt-in) =="
+new_sandbox
+GATE=src/a.cs NITS=1 run 7 APPROVE 'pr_review_set_mode --auto-approve; pr_review_finish 7' >/dev/null
+eq "posted event" "COMMENT" "$(posted_event)"
+cleanup
+
+echo "== --auto-approve-nits: a nits-only code PR with no one-way path approves =="
+new_sandbox
+out=$(GATE=src/a.cs NITS=1 run 7 APPROVE 'pr_review_set_mode --auto-approve-nits; pr_review_finish 7')
+eq "status token" "POSTED APPROVE" "$out"
+eq "posted event" "APPROVE" "$(posted_event)"
+has "footer says why" "Auto-approved: no blockers found, and no path is on the one-way list." "$(posted_body)"
+has "the nit still posts" "Rename x" "$(posted_body)"
+cleanup
+
+echo "== --auto-approve-nits: PR_REVIEW_AUTO_APPROVE=nits enables it without a flag =="
+new_sandbox
+GATE=src/a.cs PR_REVIEW_AUTO_APPROVE=nits run 7 APPROVE 'pr_review_set_mode; pr_review_finish 7' >/dev/null
+eq "posted event" "APPROVE" "$(posted_event)"
+cleanup
+
+echo "== --auto-approve-nits never overrides a blocker =="
+new_sandbox
+GATE=src/a.cs run 7 COMMENT 'pr_review_set_mode --auto-approve-nits; pr_review_finish 7' >/dev/null
+eq "posted event" "COMMENT" "$(posted_event)"
+cleanup
+
+echo "== --auto-approve-nits: a path on the wider one-way list posts as COMMENT =="
+new_sandbox
+GATE=src/a.cs NITSWAY=src/Api/appsettings.json run 7 APPROVE 'pr_review_set_mode --auto-approve-nits; pr_review_finish 7' >/dev/null
+eq "posted event" "COMMENT" "$(posted_event)"
+has "footer names the path" "\`src/Api/appsettings.json\` is on the one-way list" "$(posted_body)"
+cleanup
+
+echo "== --auto-approve-nits: a moved submodule posts as COMMENT =="
+new_sandbox
+GATE=src/a.cs NITSWAY='vendor/lib (submodule)' run 7 APPROVE 'pr_review_set_mode --auto-approve-nits; pr_review_finish 7' >/dev/null
+eq "posted event" "COMMENT" "$(posted_event)"
+has "footer names the submodule" "\`vendor/lib\` is a submodule" "$(posted_body)"
+cleanup
+
+echo "== --auto-approve-nits: a missing nitsway record fails closed =="
+new_sandbox
+GATE=src/a.cs NITSWAY=none run 7 APPROVE 'pr_review_set_mode --auto-approve-nits; pr_review_finish 7' >/dev/null
+eq "posted event" "COMMENT" "$(posted_event)"
+has "footer says it could not check" "could not be checked against the one-way list" "$(posted_body)"
+cleanup
+
+echo "== --auto-approve-nits: never over your own changes-request =="
+new_sandbox
+GATE=src/a.cs APPROVAL=changes-requested run 7 APPROVE 'pr_review_set_mode --auto-approve-nits; pr_review_finish 7' >/dev/null
+eq "posted event" "COMMENT" "$(posted_event)"
+has "footer says why" "you requested changes by hand" "$(posted_body)"
+cleanup
+
+echo "== --auto-approve-nits keeps the earlier gates: a low-risk PR approves via the file gate =="
+new_sandbox
+NITSWAY=CLAUDE.md run 7 APPROVE 'pr_review_set_mode --auto-approve-nits; pr_review_finish 7' >/dev/null
+eq "posted event" "APPROVE" "$(posted_event)"
+has_no "not the nits gate's line" "Auto-approved:" "$(posted_body)"
+cleanup
+
+echo "== --auto-approve-nits: re-approval still comes first =="
+new_sandbox
+GATE=src/a.cs APPROVAL='approved deadbeef' NITSWAY=web/package.json \
+  run 7 APPROVE 'pr_review_set_mode --auto-approve-nits; pr_review_finish 7' >/dev/null
+eq "posted event" "APPROVE" "$(posted_event)"
+has "re-approve note" "Re-approved" "$(posted_body)"
+cleanup
+
+echo "== /review-pr --auto-approve-nits records the nits mode per PR, not tick-wide =="
+new_sandbox
+out=$(run 7 APPROVE 'printf "single\nauto-approve\nauto-approve-nits\n" > "$(pr_path mode 7)"
+  auto_approve_nits_enabled 7 && echo pr=on || echo pr=off
+  auto_approve_nits_enabled 8 && echo other=on || echo other=off')
+has "this PR has it" "pr=on" "$out"
+has "the tick flag is untouched" "other=off" "$out"
+cleanup
+
+echo "== a plain --auto-approve /review-pr does not inherit a loop's nits flag =="
+new_sandbox
+out=$(run 7 APPROVE 'pr_review_set_mode --auto-approve-nits
+  printf "single\nauto-approve\n" > "$(pr_path mode 7)"
+  auto_approve_nits_enabled 7 && echo pr=on || echo pr=off')
+has "per-PR mode wins" "pr=off" "$out"
+cleanup
+
+echo "== finish clears the nitsway record =="
+new_sandbox
+out=$(GATE=src/a.cs run 7 APPROVE 'pr_review_set_mode --auto-approve-nits; pr_review_finish 7 >/dev/null
+  [ -e "$(pr_path nitsway 7)" ] && echo nitsway=present || echo nitsway=absent')
+has "nitsway cleared" "nitsway=absent" "$out"
 cleanup
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"

@@ -31,7 +31,9 @@ new_sandbox() {
   #   PR_STATE   — the PR's REST state (default open); "none" makes the info fetch fail
   #   HEAD_FAIL  — non-empty makes the head-commit lookup fail
   #   HEAD_TREE  — the head's tree SHA (default cafef00d)
-  #   PR_FILES   — the PR's files, one per line (`new<TAB>old` for a rename),
+  #   PR_FILES   — the PR's files, one per line (`new<TAB>old` for a rename; a
+  #                third field is the patch, `\n` for its newlines, or
+  #                `submodule` for a submodule pointer's patch),
   #                served as raw JSON pages honouring per_page (default 30) and
   #                page, as GitHub does. --paginate fails past page 1, as in a
   #                cloud session (see the stub). Pages asked for go to $GH_PAGES
@@ -84,7 +86,10 @@ if [ "$1" = "api" ] && [[ "$2" == *"/pulls/"*"/files"* ]]; then
   fi
   printf '%s\n' "$files" \
     | jq -R 'select(length > 0) | split("\t")
-             | {filename: .[0]} + (if (.[1] // "") != "" then {previous_filename: .[1]} else {} end)' \
+             | {filename: .[0]} + (if (.[1] // "") != "" then {previous_filename: .[1]} else {} end)
+               + (if .[2] == "submodule"
+                  then {patch: "@@ -1 +1 @@\n-Subproject commit \("a" * 40)\n+Subproject commit \("b" * 40)"}
+                  elif (.[2] // "") != "" then {patch: (.[2] | gsub("\\\\n"; "\n"))} else {} end)' \
     | jq -s --argjson p "$page" --argjson n "$per" '.[($p - 1) * $n : $p * $n]' | respond
   exit 0
 fi
@@ -201,6 +206,51 @@ mkdir -p "$HOME/.claude/fu-tools"
 echo '{"review-prs":{"one_way_paths":["src/Billing/*"]}}' > "$HOME/.claude/fu-tools/config.json"
 (cd "$SANDBOX" && PR_FILES=$'db/Migrations/1.sql\nsrc/Billing/Charge.cs' preflight 7 review_requested)
 eq "only the configured list applies" "src/Billing/Charge.cs" "$(cat "$STATE/oneway-7.txt" 2>/dev/null)"
+cleanup
+
+echo "== nits gate: plain code is clear =="
+new_sandbox
+preflight 7 review_requested
+eq "clear" "clear" "$(cat "$STATE/nitsway-7.txt" 2>/dev/null)"
+cleanup
+
+for f in src/Api/appsettings.Production.json src/Api/Api.csproj web/package.json web/package-lock.json \
+         scripts/deploy.sh build/ci.YAML CLAUDE.md .claude/settings.json src/Data/MIGRATIONS/1.cs \
+         .github/CODEOWNERS; do
+  echo "== nits gate: $f is on the wider one-way list =="
+  new_sandbox
+  PR_FILES="src/a.cs"$'\n'"$f" preflight 7 review_requested
+  eq "flagged (case-insensitive)" "$f" "$(cat "$STATE/nitsway-7.txt" 2>/dev/null)"
+  want=clear; [ "$f" = .github/CODEOWNERS ] && want=$f
+  eq "the merge-danger list is unchanged" "$want" "$(cat "$STATE/oneway-7.txt" 2>/dev/null)"
+  cleanup
+done
+
+echo "== nits gate: a rename's old path counts =="
+new_sandbox
+PR_FILES=$'src/Build.cs\tBuild.props' preflight 7 review_requested
+eq "old path flagged" "Build.props" "$(cat "$STATE/nitsway-7.txt" 2>/dev/null)"
+cleanup
+
+echo "== nits gate: a submodule the PR moves blocks it, whatever its name =="
+new_sandbox
+PR_FILES=$'src/a.cs\nvendor/lib\t\tsubmodule' preflight 7 review_requested
+eq "submodule flagged" "vendor/lib (submodule)" "$(cat "$STATE/nitsway-7.txt" 2>/dev/null)"
+eq "the gate record still reads the first path only" "src/a.cs" "$(cat "$STATE/gate-7.txt" 2>/dev/null)"
+cleanup
+
+echo "== nits gate: a text patch that mentions a submodule is not one =="
+new_sandbox
+PR_FILES=$'docs/a.txt\t\t@@ -1,2 +1,2 @@\\n-x\\n+Subproject commit is a phrase' preflight 7 review_requested
+eq "clear" "clear" "$(cat "$STATE/nitsway-7.txt" 2>/dev/null)"
+cleanup
+
+echo "== nits gate: fu-tools nits_one_way_paths replaces the defaults =="
+new_sandbox
+mkdir -p "$HOME/.claude/fu-tools"
+echo '{"review-prs":{"nits_one_way_paths":["src/Billing/*"]}}' > "$HOME/.claude/fu-tools/config.json"
+(cd "$SANDBOX" && PR_FILES=$'web/package.json\nsrc/billing/Charge.cs' preflight 7 review_requested)
+eq "only the configured list applies, case-insensitively" "src/billing/Charge.cs" "$(cat "$STATE/nitsway-7.txt" 2>/dev/null)"
 cleanup
 
 echo "== approval gate: docs + tests + UI only is low-risk =="
@@ -411,7 +461,7 @@ echo "== prior approval: a later changes-request cancels it, a later approval re
 new_sandbox
 REVIEWS=$(reviews "$(rv bot APPROVED 2026-10-01T00:00:00Z c1)" "$(rv bot CHANGES_REQUESTED 2026-10-02T00:00:00Z c2)") \
   preflight 7 review_requested
-eq "cancelled" "none" "$(approval)"
+eq "cancelled: recorded as a changes-request, which shuts the nits gate" "changes-requested" "$(approval)"
 cleanup
 new_sandbox
 REVIEWS=$(reviews "$(rv bot CHANGES_REQUESTED 2026-10-02T00:00:00Z c2)" "$(rv bot COMMENTED 2026-10-04T00:00:00Z c3)" \
